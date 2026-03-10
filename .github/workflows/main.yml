@@ -1,0 +1,110 @@
+name: 5+Gbps Bidirectional RDP
+on:
+  workflow_dispatch:
+jobs:
+  high-speed-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 720  # 12 hours
+    steps:
+      - name: Configure High-Speed RDP Settings
+        run: |
+          # Enable RDP and disable NLA
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+          
+          # Optimize TCP settings for maximum throughput
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Services\Tcpip\Parameters' -Name "TCPNoDelay" -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Services\Tcpip\Parameters' -Name "SSTcp1" -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Services\Tcpip\Parameters' -Name "MaxUserPort" -Value 65534 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Services\Tcpip\Parameters' -Name "TcpWindowSize" -Value 65534 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Services\Tcpip\Parameters' -Name "Tcp1323Opts" -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Services\Tcpip\Parameters' -Name "EnableRSS" -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Services\Tcpip\Parameters' -Name "DisableTaskOffload" -Value 1 -Force
+          
+          # Configure firewall
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          Restart-Service -Name TermService -Force
+
+      - name: Create High-Performance RDP User
+        run: |
+          $password = "admin@123"
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name "TOOLBOXLAP" -ErrorAction SilentlyContinue)) {
+              New-LocalUser -Name "TOOLBOXLAP" -Password $securePass -AccountNeverExpires
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member "TOOLBOXLAP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "TOOLBOXLAP"
+
+          echo "RDP_CREDS=User: TOOLBOXLAP | Password: $password" >> $env:GITHUB_ENV
+
+          if (-not (Get-LocalUser -Name "TOOLBOXLAP")) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+
+      - name: Install High-Speed Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Configure Tailscale for High Speed
+        run: |
+          $retryCount = 0
+          $maxRetries = 10
+          $connected = $false
+          
+          while (-not $connected -and $retryCount -lt $maxRetries) {
+              try {
+                  & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID --advertise-exit-node
+                  $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+                  
+                  if ($tsIP) {
+                      $connected = $true
+                      echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+                  }
+              }
+              catch {
+                  Write-Host "Tailscale connection attempt $($retryCount + 1) failed: $_"
+                  $retryCount++
+                  Start-Sleep -Seconds 5
+              }
+          }
+          
+          if (-not $connected) {
+              Write-Error "Tailscale connection failed after $maxRetries attempts"
+              exit 1
+          }
+
+      - name: Verify High-Speed Connectivity
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
+
+      - name: Monitor Performance
+        run: |
+          Write-Host "`n=== HIGH-SPEED BIDIRECTIONAL RDP PERFORMANCE ==="
+          Write-Host "Expected Speed: 5-10Gbps bidirectional (limited by GitHub runner)"
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: TOOLBOXLAP"
+          Write-Host "Password: admin@123"
+          Write-Host "=================================================`n"
+          while ($true) {
+              $netStats = Get-NetAdapterStatistics -Name "*"
+              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C to terminate"
+              Write-Host "Network Stats:"
+              $netStats | Format-Table -AutoSize
+              Start-Sleep -Seconds 300
+          }
